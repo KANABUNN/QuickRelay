@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -43,7 +44,18 @@ type Client struct {
 	stats                Stats
 	// boot distinguishes connection generations across process restarts.
 	boot string
+	// Logger receives connections and failed attempts. Nil discards them.
+	Logger *slog.Logger
+	// Record keeps the open socket's ID across process restarts, so a socket
+	// left open by a process that died with its host is closed on the next
+	// start. Nil disables it.
+	Record SocketRecord
 }
+
+// ErrConnectionLimit reports Socket Start HTTP 409: every simultaneous
+// connection the account allows is taken. A socket whose client vanished
+// without Socket Close keeps its slot until DMDATA's ping timeout.
+var ErrConnectionLimit = errors.New("DMDATA socket start refused: simultaneous connection limit reached (HTTP 409)")
 
 type socketRequest struct {
 	Classifications []string `json:"classifications"`
@@ -144,6 +156,9 @@ func (c *Client) start(ctx context.Context) (ticket, error) {
 		return t, errors.New("DMDATA socket start transport failed")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		return t, ErrConnectionLimit
+	}
 	if resp.StatusCode != 200 {
 		return t, fmt.Errorf("DMDATA socket start HTTP %d", resp.StatusCode)
 	}
@@ -173,32 +188,106 @@ func socketID(t ticket) (string, error) {
 	}
 	return raw, nil
 }
-func (c *Client) closeSocket(t ticket) {
-	id, err := socketID(t)
-	if err != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+
+// closeSocket sends Socket Close for id. It reports whether DMDATA no longer
+// holds that socket: closed now, or unknown to it (404, 400). Any other answer
+// leaves the socket possibly open.
+func (c *Client) closeSocket(ctx context.Context, id string) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, "DELETE", c.baseURL+"/socket/"+id, nil)
 	if err != nil {
-		return
+		return false, errors.New("invalid socket close URL")
 	}
 	c.authorize(req)
 	resp, err := c.http.Do(req)
-	if err == nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
+	if err != nil {
+		return false, errors.New("DMDATA socket close transport failed")
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	switch {
+	case resp.StatusCode/100 == 2, resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusBadRequest:
+		return true, nil
+	default:
+		return false, fmt.Errorf("DMDATA socket close HTTP %d", resp.StatusCode)
 	}
 }
+
+// release closes this session's socket when the session ends. It runs after
+// the session's context is done, so it has its own deadline.
+func (c *Client) release(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	closed, err := c.closeSocket(ctx, id)
+	if !closed {
+		c.logger().Warn("DMDATA socket close failed", "socket_id", id, "recorded", c.Record != nil, "error", err.Error())
+		return
+	}
+	c.forget()
+}
+
+// releaseRecorded closes a socket that an earlier session recorded and never
+// closed, typically in a process killed with its host. DMDATA keeps such a
+// socket open until its ping timeout, refusing Socket Start with 409 meanwhile.
+func (c *Client) releaseRecorded(ctx context.Context) {
+	if c.Record == nil {
+		return
+	}
+	id, err := c.Record.Load()
+	if err != nil {
+		c.logger().Warn("DMDATA socket record unreadable; discarding it", "error", err.Error())
+		c.forget()
+		return
+	}
+	if id == "" {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	closed, err := c.closeSocket(closeCtx, id)
+	if !closed {
+		c.logger().Warn("DMDATA socket left open by an earlier session could not be closed", "socket_id", id, "error", err.Error())
+		return
+	}
+	c.forget()
+	c.logger().Info("DMDATA socket left open by an earlier session closed", "socket_id", id)
+}
+
+func (c *Client) remember(id string) {
+	if c.Record == nil {
+		return
+	}
+	if err := c.Record.Save(id); err != nil {
+		c.logger().Warn("DMDATA socket not recorded; after a crash it holds a connection until DMDATA's ping timeout", "socket_id", id, "error", err.Error())
+	}
+}
+
+func (c *Client) forget() {
+	if c.Record == nil {
+		return
+	}
+	if err := c.Record.Clear(); err != nil {
+		c.logger().Warn("DMDATA socket record not cleared", "error", err.Error())
+	}
+}
+
+func (c *Client) logger() *slog.Logger {
+	if c.Logger != nil {
+		return c.Logger
+	}
+	return slog.New(slog.DiscardHandler)
+}
+
 func (c *Client) session(parent context.Context, handle func(context.Context, []byte) error) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	c.releaseRecorded(ctx)
 	t, err := c.start(ctx)
 	if err != nil {
 		return err
 	}
-	defer c.closeSocket(t)
+	id, _ := socketID(t) // start validated it.
+	c.remember(id)
+	defer c.release(id)
 	conn, _, err := websocket.Dial(ctx, t.WebSocket.URL, &websocket.DialOptions{Subprotocols: []string{"dmdata.v2"}, HTTPClient: c.http})
 	if err != nil {
 		return errors.New("DMDATA WebSocket connection failed")
@@ -213,7 +302,9 @@ func (c *Client) session(parent context.Context, handle func(context.Context, []
 	c.stats.Sessions++
 	c.stats.LastError = ""
 	c.stats.LastFrameAt = time.Now()
+	generation := fmt.Sprintf("%s:%d", c.boot, c.stats.Sessions)
 	c.mu.Unlock()
+	c.logger().Info("DMDATA connected", "socket_id", id, "generation", generation)
 	defer func() { c.mu.Lock(); c.stats.Connected = false; c.mu.Unlock() }()
 	frames := make(chan []byte, 256)
 	errs := make(chan error, 1)
@@ -317,20 +408,29 @@ func (c *Client) Run(ctx context.Context, handle func(context.Context, []byte) e
 	delay := time.Second
 	for ctx.Err() == nil {
 		started := time.Now()
+		before := c.Snapshot().Sessions
 		err := c.session(ctx, handle)
 		if ctx.Err() != nil {
 			return
 		}
+		reason := "session ended"
+		if err != nil {
+			reason = err.Error()
+		}
 		c.mu.Lock()
 		c.stats.Reconnects++
-		if err != nil {
-			c.stats.LastError = err.Error()
-		}
+		c.stats.LastError = reason
+		connected := c.stats.Sessions != before
 		c.mu.Unlock()
 		if time.Since(started) > time.Minute {
 			delay = time.Second
 		}
 		wait := delay + time.Duration(rand.Int64N(int64(delay/2)+1))
+		if connected {
+			c.logger().Warn("DMDATA disconnected; reconnecting", "error", reason, "retry_in", wait.Round(time.Millisecond).String())
+		} else {
+			c.logger().Warn("DMDATA connection attempt failed", "error", reason, "retry_in", wait.Round(time.Millisecond).String())
+		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():

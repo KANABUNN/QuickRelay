@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -151,6 +152,9 @@ func serve(c config.Config, st *store.Store) error {
 		if err != nil {
 			return err
 		}
+		source.Logger = logger
+		// Next to the database, in the service's state directory.
+		source.Record = dmdata.FileSocketRecord(filepath.Join(filepath.Dir(c.DBPath), "dmdata-socket-id"))
 		app.TestSender = sender
 		app.APNsConfigured = true
 		app.APNsEnvironmentAllowed = sender.Supports
