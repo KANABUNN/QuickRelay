@@ -215,6 +215,8 @@ Debug実機はsandbox/development、TestFlightはproductionです。`APNS_ENVIRO
 
 APIキーへ `socket.start`、自分のsocketを終了する `socket.close`、購読する区分の `eew.get.forecast` / `eew.get.warning` / `telegram.get.earthquake` を付与します。未契約区分は設定から外します。
 
+リレーは開いているsocketのIDを、DBと同じディレクトリの `dmdata-socket-id` に記録します。ホストの故障などでSocket Closeを送れずに止まると、DMDATAはそのsocketをPingタイムアウトまで接続数に数え、その間のSocket Startは409（同時接続数の上限）になります。次に起動したリレーは、記録したIDのsocketを閉じてから接続するので、待たずに受信を再開します。接続は `DMDATA connected`、失敗した試行は `DMDATA connection attempt failed`（理由と次の試行までの時間つき）としてjournalに残ります。
+
 ```sh
 sudoedit /etc/quick-relay/quick-relay.env
 # DMDATA_API_KEYへAPIキーを保存。
